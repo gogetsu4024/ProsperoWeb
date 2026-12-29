@@ -14,11 +14,14 @@
 // runs), PROSPEROWEB_VIDEO_SCALE=nearest (default bilinear),
 // PROSPEROWEB_VIDEO_DECODE=ui|webprocess (who decodes: ui, the default,
 // lets players send compressed video for the hardware decoder,
-// ps5_hwdec.h).
+// ps5_hwdec.h), PROSPEROWEB_VIDEO_CADENCE=0 (hardware-decoded frames are
+// shown when ready instead of on their refresh, video_cadence.h).
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <WebKit/WKBase.h>
@@ -52,6 +55,15 @@ class Ps5VideoOverlay {
   display::Region take_damage(const video::PageKey& page, int content_top, int width, int height);
   // The page's frames, locked while the result lives (compose under it).
   video::VideoServer::Frames acquire(const video::PageKey& page) { return server_->acquire(page); }
+  // The refresh-locked schedule (VideoServer::pace, note_flip).
+  video::VideoServer::Pace pace(const video::PageKey& page, std::int64_t now_us,
+                                bool can_compose) {
+    return server_->pace(page, now_us, can_compose);
+  }
+  void set_refresh_hz(double hz) { server_->set_refresh_hz(hz); }
+  void note_flip(std::int64_t done_us, bool video, std::optional<std::int64_t> target) {
+    server_->note_flip(done_us, video, target);
+  }
   // Compositor layers of acquired frames.
   static std::vector<display::VideoLayer> layers(const video::VideoServer::Frames& frames,
                                                  int content_top, int width, int height);

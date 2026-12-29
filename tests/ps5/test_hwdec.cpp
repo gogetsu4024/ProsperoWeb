@@ -1047,6 +1047,147 @@ TEST_SUITE("hwdec_geometry") {
   }
 }
 
+namespace {
+
+std::int64_t steady_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// A player with a hardware-decoded stream (pts in microseconds) whose
+// pictures 0, 42007, 84014, ... are decoded, and the server showing them.
+// (42 ms apart, each with its own grey.)
+struct CadenceRig {
+  std::shared_ptr<FakeShared> shared = std::make_shared<FakeShared>();
+  std::unique_ptr<video::VideoServer> server;
+  wire::VideoOverlayClient client;
+  std::shared_ptr<wire::RemoteVideoStream> stream;
+  video::PageKey page{static_cast<std::uint32_t>(getpid()), 5};
+
+  explicit CadenceRig(bool cadence) {
+    video::ServerOptions options;
+    options.port = 0;
+    options.stats_interval_ms = 0;
+    options.cadence = cadence;
+    options.decoder_factory = [this](const video::DecoderRequest& request, std::string&) {
+      return std::make_unique<FakeBackend>(request.width, request.height, shared);
+    };
+    server = std::make_unique<video::VideoServer>(options);
+    REQUIRE(server->start());
+    server->set_refresh_hz(119.88);
+    wire::VideoOverlayClient::Config config;
+    config.port = server->port();
+    config.pid = page.pid;
+    config.player = 3;
+    client.start(config);
+    REQUIRE(wait_until([&] { return client.usable(); }));
+    client.setGeometry(wire::Geometry{5, 0, 0, 16, 8, true, false});
+    wire::StreamOpen open;
+    open.codec = wire::Codec::H264;
+    open.width = 16;
+    open.height = 8;
+    open.extradata = avcc_record();
+    stream = client.openStream(open);
+    std::atomic<bool> abort{false};
+    REQUIRE(stream->waitForAnswer(2, abort) == wire::RemoteVideoStream::State::Hardware);
+    const Bytes delta = length_prefixed({kSlice});
+    const Bytes key = length_prefixed({kIdr});
+    for (int i = 0; i < 6; ++i) {
+      const Bytes& au = i == 0 ? key : delta;
+      REQUIRE(stream->sendPacket({0, 0, i * 42007, i * 42007, i == 0}, au.data(), au.size()));
+    }
+    std::size_t decoded = 0;
+    REQUIRE(wait_until([&] {
+      for (auto& n : stream->takeNotices()) {
+        decoded += n.hasFrame() ? 1 : 0;
+      }
+      return decoded >= 5;
+    }));
+  }
+  ~CadenceRig() {
+    stream->close("done");
+    client.stop();
+    server->stop();
+  }
+  void show(std::int64_t pts) { client.showRemote(stream->id(), 0, pts); }
+  int shown_grey() {
+    auto f = server->acquire(page);
+    return f.layers().size() == 1 ? channel(f.layers()[0].pixels[0], 0) : -1;
+  }
+  bool shows(std::int64_t pts) {
+    return wait_until([&] { return shown_grey() == expected_grey(pts); });
+  }
+};
+
+}  // namespace
+
+TEST_SUITE("video_cadence_e2e") {
+  TEST_CASE("the first frame shows at once, the next waits for its refresh") {
+    CadenceRig rig(true);
+    rig.server->note_flip(steady_us(), false, std::nullopt);
+    rig.show(0);
+    REQUIRE(rig.shows(0));
+    rig.show(42007);
+    // It is queued: pace() asks to be called again, and nothing changes on
+    // the screen, not even when it is due while the presenter is busy.
+    REQUIRE(wait_until([&] {
+      const auto pace = rig.server->pace(rig.page, steady_us() - 100000, true);
+      return pace.wake_us != 0 && !pace.target;
+    }));
+    CHECK_FALSE(rig.server->pace(rig.page, steady_us() + 100000, false).target);
+    CHECK(rig.shown_grey() == expected_grey(0));
+    // Far ahead of it a page repaint may flip; close to it, it waits.
+    CHECK_FALSE(rig.server->pace(rig.page, steady_us() - 100000, true).hold_page);
+    CHECK(rig.server->pace(rig.page, steady_us() + 100000, false).hold_page);
+    (void)rig.server->take_damage(rig.page);
+    // Due: swapped in, with its damage and the time for its flip.
+    const auto due = rig.server->pace(rig.page, steady_us() + 100000, true);
+    REQUIRE(due.target);
+    CHECK(due.not_before_us != 0);
+    CHECK_FALSE(due.hold_page);
+    CHECK(due.wake_us == 0);
+    CHECK(rig.server->take_damage(rig.page).size() == 1);
+    CHECK(rig.shown_grey() == expected_grey(42007));
+    // The same frame again (the hole was punched anew) is drawn at once.
+    rig.show(42007);
+    REQUIRE(wait_until([&] { return rig.server->take_damage(rig.page).size() == 1; }));
+  }
+
+  TEST_CASE("clearing or resizing drops what is queued; the next frame shows at once") {
+    CadenceRig rig(true);
+    rig.server->note_flip(steady_us(), false, std::nullopt);
+    rig.show(0);
+    REQUIRE(rig.shows(0));
+    rig.show(42007);
+    REQUIRE(wait_until(
+        [&] { return rig.server->pace(rig.page, steady_us() - 100000, true).wake_us != 0; }));
+    // The box moves to another size: the newest picture, scaled for it.
+    rig.client.setGeometry(wire::Geometry{5, 0, 0, 32, 16, true, true});
+    REQUIRE(rig.shows(42007));
+    CHECK_FALSE(rig.server->pace(rig.page, steady_us() + 100000, true).target);
+    rig.show(84014);
+    REQUIRE(rig.shows(84014));
+  }
+
+  TEST_CASE("without the schedule, or before any flip, frames show when ready") {
+    for (const bool cadence : {false, true}) {
+      CadenceRig rig(cadence);
+      if (!cadence) {
+        rig.server->note_flip(steady_us(), false, std::nullopt);
+      }
+      for (int i = 0; i < 4; ++i) {
+        rig.show(i * 42007);
+        REQUIRE(rig.shows(i * 42007));
+      }
+      const auto pace = rig.server->pace(rig.page, steady_us(), true);
+      CHECK_FALSE(pace.target);
+      CHECK_FALSE(pace.hold_page);
+      CHECK(pace.wake_us == 0);
+    }
+  }
+}
+
 TEST_SUITE("hwdec_visibility") {
   struct Harness {
     std::shared_ptr<FakeShared> shared = std::make_shared<FakeShared>();
@@ -1074,7 +1215,7 @@ TEST_SUITE("hwdec_visibility") {
           }
         }
       };
-      callbacks.deliver = [this](const display::ImageView& view) {
+      callbacks.deliver = [this](const display::ImageView& view, const video::FrameTiming&) {
         last_grey = channel(view.pixels[0], 0);
         delivered++;
       };

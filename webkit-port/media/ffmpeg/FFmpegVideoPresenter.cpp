@@ -10,6 +10,7 @@
 #include "FFmpegLog.h"
 #include "FFmpegVideoDecoder.h"
 #include "FFmpegVideoOverlay.h"
+#include <cmath>
 #include <wtf/MainThread.h>
 #include <wtf/MonotonicTime.h>
 
@@ -171,6 +172,8 @@ void FFmpegVideoPresenter::setSerial(unsigned serial)
     // Taken while present() runs, so the presenter never peeks the decoder
     // with a stale serial (peekFrame() discards frames of other serials).
     Locker locker { m_lock };
+    if (m_serial != serial)
+        ffmpegMediaLog("presenter: setSerial %u -> %u", m_serial, serial);
     m_serial = serial;
     m_woken = true;
     m_condition.notifyAll();
@@ -179,6 +182,8 @@ void FFmpegVideoPresenter::setSerial(unsigned serial)
 void FFmpegVideoPresenter::setSeeking(bool seeking, double seekTime)
 {
     Locker locker { m_lock };
+    if (m_seeking != seeking)
+        ffmpegMediaLog("presenter: seeking=%d at %.3f", seeking ? 1 : 0, seekTime);
     m_seeking = seeking;
     m_seekTime = seekTime;
     m_woken = true;
@@ -205,7 +210,7 @@ void FFmpegVideoPresenter::run()
         double wait = present(now);
         if (m_stats.intervalElapsed(now, statsIntervalSeconds)) {
             if (m_stats.due())
-                ffmpegMediaLog("%s%s", m_stats.line().c_str(), m_logTag);
+                ffmpegMediaLog("%s | audio-video clock offset %.1f ms%s", m_stats.line().c_str(), m_smoothClock.offset() * 1000, m_logTag);
             m_stats.reset(now);
         }
         Locker locker { m_lock };
@@ -232,10 +237,31 @@ double FFmpegVideoPresenter::present(double now)
         double seekTime = m_seekTime;
         bool running = m_clock->running();
         double rate = m_clock->rate();
+        if (serial != m_clockSerial) {
+            m_clockSerial = serial;
+            m_smoothClock.reset();
+        }
+        // Playing: the smooth clock. Otherwise the position stands still (or
+        // is the seek target), and playing starts from the audio clock again.
+        bool smooth = running && !seeking && rate > 0 && !m_clock->stalled();
+        if (!smooth)
+            m_smoothClock.reset();
+        double earlyTolerance = smooth ? FFmpegMedia::presenterSmoothEarlyTolerance : FFmpegMedia::presenterEarlyTolerance;
         auto position = [&](double at) {
-            return seeking ? seekTime : m_clock->time(at);
+            if (seeking)
+                return seekTime;
+            double audio = m_clock->time(at);
+            return smooth ? m_smoothClock.update(at, audio, rate) : audio;
         };
         double clock = position(now);
+        if (m_smoothClock.snaps() != m_loggedSnaps) {
+            m_loggedSnaps = m_smoothClock.snaps();
+            ffmpegMediaLog("presenter: video clock jumped to the audio clock at %.3f (jump %u)%s", clock, m_loggedSnaps, m_logTag);
+        }
+        if (m_smoothClock.stops() != m_loggedStops) {
+            m_loggedStops = m_smoothClock.stops();
+            ffmpegMediaLog("presenter: the audio clock stands still, video waits at %.3f (stop %u)%s", clock, m_loggedStops, m_logTag);
+        }
         m_decoder->setClockHint(clock);
         bool needFirstFrame = !m_current || m_current->serial != serial;
         std::optional<double> untilDue;
@@ -247,7 +273,7 @@ double FFmpegVideoPresenter::present(double now)
             // Paused or seeking: the first frame at the new position shows at
             // once, even though the clock has not reached it.
             bool showAtOnce = needFirstFrame && (seeking || !running);
-            auto decision = FFmpegMedia::decidePresentation(frame->pts, frame->duration, nextPts, clock, showAtOnce);
+            auto decision = FFmpegMedia::decidePresentation(frame->pts, frame->duration, nextPts, clock, showAtOnce, earlyTolerance);
             if (decision.action == FFmpegMedia::PresentAction::Wait) {
                 untilDue = decision.untilDue;
                 break;
@@ -280,6 +306,20 @@ double FFmpegVideoPresenter::present(double now)
         }
         // Still waiting for the first frame of a seek: keep polling.
         wait = FFmpegMedia::presenterWaitSeconds(untilDue, rate, running || needFirstFrame);
+        // Diagnostic: if nothing was presented for over a second although
+        // something should be, say why (clock stuck? decoder empty? state
+        // wrong?). One line a second.
+        if (events || (!running && !seeking))
+            m_lastEvent = now;
+        if (now - std::max(m_lastEvent, m_lastIdleLog) >= 1.0) {
+            m_lastIdleLog = now;
+            char until[32] = "none";
+            if (untilDue)
+                std::snprintf(until, sizeof(until), "%.3f", *untilDue);
+            ffmpegMediaLog("presenter: idle running=%d seeking=%d rate=%.2f clock=%.3f serial=%u first=%d untilDue=%s hasFrame=%d wait=%.3f",
+                running ? 1 : 0, seeking ? 1 : 0, rate, clock, serial, needFirstFrame ? 1 : 0, until,
+                m_decoder->peekFrame(serial) ? 1 : 0, wait);
+        }
     }
     if (events)
         post(events);

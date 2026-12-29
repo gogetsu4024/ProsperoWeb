@@ -4,7 +4,10 @@
 // (FFmpegVideoPresenter.h). Engine-independent (no WebCore/WTF/ffmpeg):
 // callers pass the clock time, so the host tests drive it with a fake clock.
 //
-//  - a frame is due once the clock reached its pts (5 ms early tolerance);
+//  - while playing, frames are timed by SmoothVideoClock, which follows the
+//    audio clock without its steps;
+//  - a frame is due once the clock reached its pts (5 ms early tolerance on
+//    the audio clock, which moves in steps; 0.5 ms on the smooth one);
 //    the presenter sleeps until then, at most maxWaitSeconds at a time,
 //    because an audio-driven clock can jump;
 //  - a due frame is shown even when it is late, unless it is more than
@@ -15,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -23,6 +27,8 @@ namespace WebCore {
 namespace FFmpegMedia {
 
 constexpr double presenterEarlyTolerance = 0.005;
+// On the smooth clock an early frame is only jitter: wait for its time.
+constexpr double presenterSmoothEarlyTolerance = 0.0005;
 constexpr double presenterLateIntervals = 1.5;
 constexpr double presenterDefaultInterval = 1.0 / 30;
 constexpr double presenterMinWaitSeconds = 0.001;
@@ -54,7 +60,7 @@ inline double presentationInterval(double framePts, double frameDuration, std::o
     return std::clamp(interval, 1.0 / 240, 0.25);
 }
 
-inline PresentDecision decidePresentation(double framePts, double frameDuration, std::optional<double> nextPts, double clock, bool showAtOnce)
+inline PresentDecision decidePresentation(double framePts, double frameDuration, std::optional<double> nextPts, double clock, bool showAtOnce, double earlyTolerance = presenterEarlyTolerance)
 {
     PresentDecision decision;
     if (showAtOnce) {
@@ -62,7 +68,7 @@ inline PresentDecision decidePresentation(double framePts, double frameDuration,
         decision.lateness = std::max(0.0, clock - framePts);
         return decision;
     }
-    if (framePts > clock + presenterEarlyTolerance) {
+    if (framePts > clock + earlyTolerance) {
         decision.action = PresentAction::Wait;
         decision.untilDue = framePts - clock;
         return decision;
@@ -113,6 +119,106 @@ inline double presenterWaitSeconds(std::optional<double> untilDue, double rate, 
     double wall = rate > 0 ? *untilDue / rate : *untilDue;
     return std::clamp(wall, presenterMinWaitSeconds, presenterMaxWaitSeconds);
 }
+
+// The playback position frames are timed by. The audio clock is the master,
+// but it advances in report steps and wobbles by milliseconds, which showed as
+// uneven frame times. This clock runs on wall time and leans towards the audio
+// clock by at most 1 % of speed (inaudible as lip-sync error, invisible as
+// motion); only a real jump (a seek, an audio gap) moves it at once.
+class SmoothVideoClock {
+public:
+    // Fraction of the offset corrected per second.
+    static constexpr double followGain = 0.5;
+    static constexpr double maxSlew = 0.01;
+    static constexpr double snapSeconds = 0.25;
+    // Just started: line up at once instead of slewing for many seconds.
+    static constexpr double settleSeconds = 2.0;
+    static constexpr double settleSnapSeconds = 0.04;
+    // The audio clock not moving for this long has stopped (its reports come
+    // every 20 ms or so).
+    static constexpr double standstillSeconds = 0.08;
+    // Not read for this long: nothing to continue from.
+    static constexpr double maxGapSeconds = 1.0;
+
+    // The position at wall time `now`, given the audio clock's. It stands
+    // still until the audio clock moves: at the start the sound needs
+    // 100-200 ms to reach the speakers, and it can stop later (underrun).
+    double update(double now, double audio, double rate)
+    {
+        double elapsed = now - m_now;
+        if (!m_valid || rate != m_rate || elapsed < 0 || elapsed > maxGapSeconds) {
+            if (m_valid)
+                ++m_snaps;
+            m_valid = true;
+            m_moving = false;
+            m_rate = rate;
+            return jump(now, audio);
+        }
+        bool audioMoved = audio != m_audio;
+        if (!m_moving) {
+            if (!audioMoved) {
+                m_now = now;
+                return m_position;
+            }
+            m_moving = true;
+            m_startedAt = now;
+            return jump(now, audio);
+        }
+        if (!audioMoved && now - m_audioMovedAt > standstillSeconds) {
+            ++m_stops;
+            m_moving = false;
+            m_now = now;
+            return m_position;
+        }
+        double predicted = m_position + elapsed * rate;
+        double limit = now - m_startedAt < settleSeconds ? settleSnapSeconds : snapSeconds;
+        if (std::abs(audio - predicted) > limit) {
+            ++m_snaps;
+            return jump(now, audio);
+        }
+        if (audioMoved) {
+            m_audio = audio;
+            m_audioMovedAt = now;
+        }
+        m_offset = audio - predicted;
+        m_position = predicted + std::clamp(m_offset * followGain, -maxSlew, maxSlew) * rate * elapsed;
+        m_now = now;
+        return m_position;
+    }
+
+    // The next update() starts at the audio clock (paused, stalled, seeking).
+    void reset() { m_valid = false; }
+
+    // Audio clock minus this clock at the last update.
+    double offset() const { return m_offset; }
+    // Times it jumped to the audio clock while running.
+    unsigned snaps() const { return m_snaps; }
+    // Times it stopped because the audio clock did.
+    unsigned stops() const { return m_stops; }
+
+private:
+    double jump(double now, double audio)
+    {
+        m_position = audio;
+        m_offset = 0;
+        m_audio = audio;
+        m_audioMovedAt = now;
+        m_now = now;
+        return m_position;
+    }
+
+    bool m_valid { false };
+    bool m_moving { false };
+    double m_now { 0 };
+    double m_position { 0 };
+    double m_rate { 1 };
+    double m_offset { 0 };
+    double m_audio { 0 };
+    double m_audioMovedAt { 0 };
+    double m_startedAt { 0 };
+    unsigned m_snaps { 0 };
+    unsigned m_stops { 0 };
+};
 
 // Per-interval counters for the "presenter:" log line.
 class PresenterStats {

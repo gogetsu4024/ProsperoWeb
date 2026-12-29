@@ -85,11 +85,20 @@ class DecoderBackend {
 using DecoderFactory =
     std::function<std::unique_ptr<DecoderBackend>(const DecoderRequest&, std::string& reason)>;
 
+// When a delivered picture belongs on the screen.
+struct FrameTiming {
+  std::uint32_t serial = 0;  // changes with every seek
+  std::int64_t pts = 0;      // in the stream's time base
+  // The player asked for this picture now; false: the one on screen again
+  // (the box was resized or shown).
+  bool fresh = false;
+};
+
 struct HwStreamCallbacks {
   // A message for the client (complete wire message). Any thread.
   std::function<void(std::vector<std::uint8_t>&&)> send;
   // A converted picture for the player's video box (the present thread).
-  std::function<void(const display::ImageView&)> deliver;
+  std::function<void(const display::ImageView&, const FrameTiming&)> deliver;
   // The player's video box size, to pick the 2x reduction for 4K.
   std::function<void(int& width, int& height)> target_size;
 };
@@ -177,6 +186,7 @@ class HwStream {
   bool rerender_pending_ = false;       // lock_
   bool hidden_ = false;                 // lock_
   std::uint32_t show_count_ = 0;        // lock_: show() calls, for SlotWaitPolicy
+  int stale_show_logs_ = 0;             // lock_
 
   // Decode thread only.
   StreamConfig config_;
@@ -209,8 +219,18 @@ class HwStream {
     double convert_ms = 0;
     double convert_max_ms = 0;
     int width = 0, height = 0, out_w = 0, out_h = 0;
+    // Intervals between successive conversions (present thread): min / sum /
+    // max ms over the window, plus how many intervals were seen. This is how
+    // evenly the player's shows arrive; what the screen shows is the
+    // "cadence:" line (video_cadence.h).
+    double ival_min_ms = 0;
+    double ival_sum_ms = 0;
+    double ival_max_ms = 0;
+    std::uint32_t ival_count = 0;
   } stats_;
   std::int64_t stats_start_ms_ = 0;
+  // Last present timestamp (present thread only), for the interval stat.
+  std::int64_t last_present_ms_ = 0;
 
   std::thread decode_thread_;
   std::thread present_thread_;

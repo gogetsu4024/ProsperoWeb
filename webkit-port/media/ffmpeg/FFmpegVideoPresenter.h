@@ -147,6 +147,13 @@ private:
     FFmpegMedia::PresenterStats m_stats;
     unsigned m_endSerialPosted { 0 };
     bool m_endPosted { false };
+    double m_lastIdleLog { 0 };
+    double m_lastEvent { 0 };
+    // What frames are timed by while playing.
+    FFmpegMedia::SmoothVideoClock m_smoothClock;
+    unsigned m_clockSerial { 0 };
+    unsigned m_loggedSnaps { 0 };
+    unsigned m_loggedStops { 0 };
 
     std::atomic<unsigned> m_dropped { 0 };
     std::atomic<unsigned> m_pendingEvents { 0 };

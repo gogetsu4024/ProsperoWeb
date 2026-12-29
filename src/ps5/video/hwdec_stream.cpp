@@ -147,6 +147,14 @@ void HwStream::show(std::uint32_t serial, std::int64_t pts) {
   {
     std::lock_guard<std::mutex> lock(lock_);
     if (serial != queue_serial_) {
+      // From before the last flush: that picture is gone. Logged a few times,
+      // so a player that never catches up shows in log.txt.
+      if (stale_show_logs_ < 8) {
+        ++stale_show_logs_;
+        ps5_log_printf("hwdec: stream %u: show with old serial %u (now %u, pts %" PRId64
+                       "), ignored",
+                       id_, serial, queue_serial_, pts);
+      }
       return;
     }
     const FrameSlots::ShowResult result = slots_.show(pts);
@@ -619,17 +627,21 @@ void HwStream::present_loop() {
   while (true) {
     int slot = -1;
     Nv12View picture;
+    FrameTiming timing;
     {
       std::unique_lock<std::mutex> lock(lock_);
       present_wake_.wait(lock, [this] { return stop_ || show_pending_ || rerender_pending_; });
       if (stop_) {
         return;
       }
+      timing.fresh = show_pending_ && slots_.has_position();
       show_pending_ = rerender_pending_ = false;
       slot = slots_.current();
       if (slot < 0) {
         continue;
       }
+      timing.serial = queue_serial_;
+      timing.pts = timing.fresh ? slots_.current_pts() : 0;
       slots_.pin(slot);
       picture = pictures_[static_cast<std::size_t>(slot)];
     }
@@ -655,10 +667,23 @@ void HwStream::present_loop() {
       stats_.convert_max_ms = std::max(stats_.convert_max_ms, ms);
       stats_.out_w = out_w;
       stats_.out_h = out_h;
+      const std::int64_t now = now_ms();
+      if (last_present_ms_ != 0) {
+        const double dt = static_cast<double>(now - last_present_ms_);
+        if (stats_.ival_count == 0) {
+          stats_.ival_min_ms = dt;
+        } else {
+          stats_.ival_min_ms = std::min(stats_.ival_min_ms, dt);
+        }
+        stats_.ival_max_ms = std::max(stats_.ival_max_ms, dt);
+        stats_.ival_sum_ms += dt;
+        stats_.ival_count++;
+      }
+      last_present_ms_ = now;
     }
     slot_freed_.notify_all();
     if (callbacks_.deliver && out_w > 0 && out_h > 0) {
-      callbacks_.deliver(display::ImageView{argb.data(), out_w, out_h, out_w});
+      callbacks_.deliver(display::ImageView{argb.data(), out_w, out_h, out_w}, timing);
     }
   }
 }
@@ -688,12 +713,15 @@ void HwStream::maybe_log_stats() {
   ps5_log_printf(
       "hwdec: stats %.1fs: decoded %.1f fps (%dx%d, decode call %.2f ms), convert %.2f/%.2f ms "
       "-> %dx%d, queue %zu, held %d, in decoder %d, presented %u, shows %u, late %u, dropped %u, "
-      "evicted %u",
+      "evicted %u, ival %.1f/%.1f/%.1f ms (%u)",
       seconds, stats.decoded / seconds, stats.width, stats.height,
       stats.decoded ? stats.decode_ms / stats.decoded : 0.0,
       stats.presented ? stats.convert_ms / stats.presented : 0.0, stats.convert_max_ms,
       stats.out_w, stats.out_h, queued, held, in_decoder, stats.presented, stats.shows,
-      stats.late, stats.dropped, stats.evicted);
+      stats.late, stats.dropped, stats.evicted,
+      stats.ival_count ? stats.ival_min_ms : 0.0,
+      stats.ival_count ? stats.ival_sum_ms / stats.ival_count : 0.0,
+      stats.ival_max_ms, stats.ival_count);
 }
 
 }  // namespace prosperoweb::video

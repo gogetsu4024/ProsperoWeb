@@ -358,6 +358,7 @@ endless relaunches hammer websrv.
 | `PROSPEROWEB_VIDEO_TRANSPORT` | auto | `shm`, `file` or `tcp`: force the overlay's pixel transport (auto tries them in that order) |
 | `PROSPEROWEB_VIDEO_SHM_DIR` | `/data/prosperoweb/tmp` | directory of the overlay's `file` transport segments (unlinked once mapped) |
 | `PROSPEROWEB_VIDEO_SCALE` | `bilinear` | `nearest`: cheaper overlay scaling in the UI |
+| `PROSPEROWEB_VIDEO_CADENCE` | on | `0` or `off`: show hardware-decoded frames as soon as they arrive instead of at the screen refresh their timestamp maps to (`src/ps5/video/video_cadence.h`). The `cadence:` log line, every 5 s, counts how many refreshes each frame was held |
 | `PROSPEROWEB_VIDEO_DECODE` | `ui` | who decodes H.264/HEVC: `ui` (the UI's hardware decoder, falling back to the WebProcess) or `webprocess` (software only; the UI then does not load the decoder either); see [Hardware video decoding](#hardware-video-decoding) |
 | `PROSPEROWEB_HWDEC` | native title: on; websrv payload: off | native title: `0` does not load `libSceVideodec2`; payload: `1` opts in to the background probe (off by default, see below) |
 | `PROSPEROWEB_HWDEC_PROBE` | on demand | `startup`: probe the hardware decoder right after the UI started instead of on the first video stream (in the background either way, 3 s watchdog per call) |

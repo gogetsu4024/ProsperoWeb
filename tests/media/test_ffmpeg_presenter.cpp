@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <deque>
 #include <optional>
 
@@ -139,6 +141,111 @@ TEST_SUITE("media_presenter") {
     CHECK(presenterWaitSeconds(0.006, 1, true) == doctest::Approx(0.006));
     CHECK(presenterWaitSeconds(0.006, 2, true) == doctest::Approx(0.003));
     CHECK(presenterWaitSeconds(0.0, 1, true) == doctest::Approx(presenterMinWaitSeconds));
+  }
+
+  TEST_CASE("the smooth clock removes the audio clock's steps and wobble") {
+    // Audio that advances in 21.3 ms reports, wobbles by 3 ms and runs 0.1 %
+    // slower than the wall clock.
+    SmoothVideoClock clock;
+    double previous = 0;
+    double worst = 0;
+    double offset = 0;
+    for (int i = 0; i <= 15000; ++i) {
+        double now = 100 + i * 0.004;
+        double real = i * 0.004 * 0.999;
+        double audio = std::floor(real / 0.0213) * 0.0213 + 0.003 * std::sin(i * 0.7);
+        double position = clock.update(now, audio, 1);
+        if (i > 10) {
+            // Never backwards, never more than 1 % off real time.
+            CHECK(position - previous >= 0.004 * 0.99 - 1e-9);
+            CHECK(position - previous <= 0.004 * 1.01 + 1e-9);
+        }
+        if (i > 5000) {
+            worst = std::max(worst, std::abs(position - real));
+            offset += (position - real) / 10000;
+        }
+        previous = position;
+    }
+    CHECK(worst < 0.025); // half a report behind plus the drift
+    CHECK(std::abs(offset + 0.0106) < 0.006);
+    CHECK(clock.snaps() == 0);
+  }
+
+  TEST_CASE("the smooth clock: small offsets slew, large ones and pauses restart it") {
+    SmoothVideoClock clock;
+    CHECK(clock.update(10, 5, 1) == doctest::Approx(5));
+    // The audio is 40 ms ahead from now on: closed within seconds, no jump.
+    double position = 5;
+    for (int i = 1; i <= 2500; ++i)
+        position = clock.update(10 + i * 0.004, 5.04 + i * 0.004, 1);
+    CHECK(position == doctest::Approx(15.04).epsilon(0.0003));
+    CHECK(clock.snaps() == 0);
+    // An audio hiccup of 60 ms does not stop it.
+    double before = position;
+    for (int i = 1; i <= 15; ++i)
+        position = clock.update(20 + i * 0.004, 15.04, 1);
+    CHECK(position - before >= 0.058);
+    CHECK(clock.stops() == 0);
+    // Half a second away: at once.
+    CHECK(clock.update(20.064, 15.7, 1) == doctest::Approx(15.7));
+    CHECK(clock.snaps() == 1);
+    // Another speed, and after a reset: from the audio clock, no jump counted
+    // for the reset.
+    CHECK(clock.update(20.068, 15.72, 2) == doctest::Approx(15.72));
+    CHECK(clock.update(20.078, 15.74, 2) == doctest::Approx(15.74));
+    clock.reset();
+    CHECK(clock.update(20.2, 3, 2) == doctest::Approx(3));
+    CHECK(clock.snaps() == 2);
+  }
+
+  TEST_CASE("the smooth clock starts with the sound, not before it") {
+    // The audio clock stands at the start position for 190 ms (buffers fill),
+    // then runs. The video clock used to run ahead and slew back for 15 s.
+    SmoothVideoClock clock;
+    for (int i = 0; i <= 2000; ++i) {
+        double t = i * 0.004;
+        double audio = 871 + std::max(0.0, t - 0.19);
+        double position = clock.update(50 + t, audio, 1);
+        CHECK(std::abs(position - audio) < 0.0045);
+    }
+    CHECK(clock.snaps() == 0);
+    CHECK(clock.stops() == 0);
+  }
+
+  TEST_CASE("the smooth clock lines up at once when it just started") {
+    // The first reports are 60 ms off; corrected half a second in.
+    SmoothVideoClock clock;
+    double position = 0;
+    double audio = 0;
+    for (int i = 0; i <= 250; ++i) {
+        double t = i * 0.004;
+        audio = t + (t > 0.5 ? 0.06 : 0);
+        position = clock.update(50 + t, audio, 1);
+    }
+    CHECK(position == doctest::Approx(audio));
+    CHECK(clock.snaps() == 1);
+  }
+
+  TEST_CASE("the smooth clock stops with the sound and goes on with it") {
+    SmoothVideoClock clock;
+    double position = 0;
+    double audio = 0;
+    // 3 s of sound, 5 s of nothing, then sound again.
+    for (int i = 0; i <= 2500; ++i) {
+        double t = i * 0.004;
+        audio = std::min(t, 3.0) + std::max(0.0, t - 8.0);
+        position = clock.update(50 + t, audio, 1);
+        CHECK(std::abs(position - audio) < SmoothVideoClock::standstillSeconds + 0.01);
+    }
+    CHECK(position == doctest::Approx(audio));
+    CHECK(clock.stops() == 1);
+    // It used to jump back every 0.25 s.
+    CHECK(clock.snaps() == 0);
+  }
+
+  TEST_CASE("on the smooth clock frames wait for their time") {
+    CHECK(decidePresentation(1.0, 0.04, 1.04, 0.996, false, presenterSmoothEarlyTolerance).action == PresentAction::Wait);
+    CHECK(decidePresentation(1.0, 0.04, 1.04, 0.9996, false, presenterSmoothEarlyTolerance).action == PresentAction::Show);
   }
 
   TEST_CASE("stats line") {

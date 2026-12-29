@@ -2871,17 +2871,20 @@ index 000000000..92ea7d596
 +} // namespace WebCore
 diff --git a/Source/WebCore/platform/graphics/ffmpeg/FFmpegPresenterPolicy.h b/Source/WebCore/platform/graphics/ffmpeg/FFmpegPresenterPolicy.h
 new file mode 100644
-index 000000000..ee4b0c64b
+index 000000000..f07be6f27
 --- /dev/null
 +++ b/Source/WebCore/platform/graphics/ffmpeg/FFmpegPresenterPolicy.h
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,279 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +//
 +// Frame presentation rules of the ffmpeg media engine's presenter thread
 +// (FFmpegVideoPresenter.h). Engine-independent (no WebCore/WTF/ffmpeg):
 +// callers pass the clock time, so the host tests drive it with a fake clock.
 +//
-+//  - a frame is due once the clock reached its pts (5 ms early tolerance);
++//  - while playing, frames are timed by SmoothVideoClock, which follows the
++//    audio clock without its steps;
++//  - a frame is due once the clock reached its pts (5 ms early tolerance on
++//    the audio clock, which moves in steps; 0.5 ms on the smooth one);
 +//    the presenter sleeps until then, at most maxWaitSeconds at a time,
 +//    because an audio-driven clock can jump;
 +//  - a due frame is shown even when it is late, unless it is more than
@@ -2892,6 +2895,7 @@ index 000000000..ee4b0c64b
 +#pragma once
 +
 +#include <algorithm>
++#include <cmath>
 +#include <cstdio>
 +#include <optional>
 +#include <string>
@@ -2900,6 +2904,8 @@ index 000000000..ee4b0c64b
 +namespace FFmpegMedia {
 +
 +constexpr double presenterEarlyTolerance = 0.005;
++// On the smooth clock an early frame is only jitter: wait for its time.
++constexpr double presenterSmoothEarlyTolerance = 0.0005;
 +constexpr double presenterLateIntervals = 1.5;
 +constexpr double presenterDefaultInterval = 1.0 / 30;
 +constexpr double presenterMinWaitSeconds = 0.001;
@@ -2931,7 +2937,7 @@ index 000000000..ee4b0c64b
 +    return std::clamp(interval, 1.0 / 240, 0.25);
 +}
 +
-+inline PresentDecision decidePresentation(double framePts, double frameDuration, std::optional<double> nextPts, double clock, bool showAtOnce)
++inline PresentDecision decidePresentation(double framePts, double frameDuration, std::optional<double> nextPts, double clock, bool showAtOnce, double earlyTolerance = presenterEarlyTolerance)
 +{
 +    PresentDecision decision;
 +    if (showAtOnce) {
@@ -2939,7 +2945,7 @@ index 000000000..ee4b0c64b
 +        decision.lateness = std::max(0.0, clock - framePts);
 +        return decision;
 +    }
-+    if (framePts > clock + presenterEarlyTolerance) {
++    if (framePts > clock + earlyTolerance) {
 +        decision.action = PresentAction::Wait;
 +        decision.untilDue = framePts - clock;
 +        return decision;
@@ -2990,6 +2996,106 @@ index 000000000..ee4b0c64b
 +    double wall = rate > 0 ? *untilDue / rate : *untilDue;
 +    return std::clamp(wall, presenterMinWaitSeconds, presenterMaxWaitSeconds);
 +}
++
++// The playback position frames are timed by. The audio clock is the master,
++// but it advances in report steps and wobbles by milliseconds, which showed as
++// uneven frame times. This clock runs on wall time and leans towards the audio
++// clock by at most 1 % of speed (inaudible as lip-sync error, invisible as
++// motion); only a real jump (a seek, an audio gap) moves it at once.
++class SmoothVideoClock {
++public:
++    // Fraction of the offset corrected per second.
++    static constexpr double followGain = 0.5;
++    static constexpr double maxSlew = 0.01;
++    static constexpr double snapSeconds = 0.25;
++    // Just started: line up at once instead of slewing for many seconds.
++    static constexpr double settleSeconds = 2.0;
++    static constexpr double settleSnapSeconds = 0.04;
++    // The audio clock not moving for this long has stopped (its reports come
++    // every 20 ms or so).
++    static constexpr double standstillSeconds = 0.08;
++    // Not read for this long: nothing to continue from.
++    static constexpr double maxGapSeconds = 1.0;
++
++    // The position at wall time `now`, given the audio clock's. It stands
++    // still until the audio clock moves: at the start the sound needs
++    // 100-200 ms to reach the speakers, and it can stop later (underrun).
++    double update(double now, double audio, double rate)
++    {
++        double elapsed = now - m_now;
++        if (!m_valid || rate != m_rate || elapsed < 0 || elapsed > maxGapSeconds) {
++            if (m_valid)
++                ++m_snaps;
++            m_valid = true;
++            m_moving = false;
++            m_rate = rate;
++            return jump(now, audio);
++        }
++        bool audioMoved = audio != m_audio;
++        if (!m_moving) {
++            if (!audioMoved) {
++                m_now = now;
++                return m_position;
++            }
++            m_moving = true;
++            m_startedAt = now;
++            return jump(now, audio);
++        }
++        if (!audioMoved && now - m_audioMovedAt > standstillSeconds) {
++            ++m_stops;
++            m_moving = false;
++            m_now = now;
++            return m_position;
++        }
++        double predicted = m_position + elapsed * rate;
++        double limit = now - m_startedAt < settleSeconds ? settleSnapSeconds : snapSeconds;
++        if (std::abs(audio - predicted) > limit) {
++            ++m_snaps;
++            return jump(now, audio);
++        }
++        if (audioMoved) {
++            m_audio = audio;
++            m_audioMovedAt = now;
++        }
++        m_offset = audio - predicted;
++        m_position = predicted + std::clamp(m_offset * followGain, -maxSlew, maxSlew) * rate * elapsed;
++        m_now = now;
++        return m_position;
++    }
++
++    // The next update() starts at the audio clock (paused, stalled, seeking).
++    void reset() { m_valid = false; }
++
++    // Audio clock minus this clock at the last update.
++    double offset() const { return m_offset; }
++    // Times it jumped to the audio clock while running.
++    unsigned snaps() const { return m_snaps; }
++    // Times it stopped because the audio clock did.
++    unsigned stops() const { return m_stops; }
++
++private:
++    double jump(double now, double audio)
++    {
++        m_position = audio;
++        m_offset = 0;
++        m_audio = audio;
++        m_audioMovedAt = now;
++        m_now = now;
++        return m_position;
++    }
++
++    bool m_valid { false };
++    bool m_moving { false };
++    double m_now { 0 };
++    double m_position { 0 };
++    double m_rate { 1 };
++    double m_offset { 0 };
++    double m_audio { 0 };
++    double m_audioMovedAt { 0 };
++    double m_startedAt { 0 };
++    unsigned m_snaps { 0 };
++    unsigned m_stops { 0 };
++};
 +
 +// Per-interval counters for the "presenter:" log line.
 +class PresenterStats {
@@ -8311,10 +8417,10 @@ index 000000000..776fa736c
 +} // namespace WebCore
 diff --git a/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.cpp b/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.cpp
 new file mode 100644
-index 000000000..c712e1d95
+index 000000000..293cbaf59
 --- /dev/null
 +++ b/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.cpp
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,347 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +
 +#include "config.h"
@@ -8327,6 +8433,7 @@ index 000000000..c712e1d95
 +#include "FFmpegLog.h"
 +#include "FFmpegVideoDecoder.h"
 +#include "FFmpegVideoOverlay.h"
++#include <cmath>
 +#include <wtf/MainThread.h>
 +#include <wtf/MonotonicTime.h>
 +
@@ -8488,6 +8595,8 @@ index 000000000..c712e1d95
 +    // Taken while present() runs, so the presenter never peeks the decoder
 +    // with a stale serial (peekFrame() discards frames of other serials).
 +    Locker locker { m_lock };
++    if (m_serial != serial)
++        ffmpegMediaLog("presenter: setSerial %u -> %u", m_serial, serial);
 +    m_serial = serial;
 +    m_woken = true;
 +    m_condition.notifyAll();
@@ -8496,6 +8605,8 @@ index 000000000..c712e1d95
 +void FFmpegVideoPresenter::setSeeking(bool seeking, double seekTime)
 +{
 +    Locker locker { m_lock };
++    if (m_seeking != seeking)
++        ffmpegMediaLog("presenter: seeking=%d at %.3f", seeking ? 1 : 0, seekTime);
 +    m_seeking = seeking;
 +    m_seekTime = seekTime;
 +    m_woken = true;
@@ -8522,7 +8633,7 @@ index 000000000..c712e1d95
 +        double wait = present(now);
 +        if (m_stats.intervalElapsed(now, statsIntervalSeconds)) {
 +            if (m_stats.due())
-+                ffmpegMediaLog("%s%s", m_stats.line().c_str(), m_logTag);
++                ffmpegMediaLog("%s | audio-video clock offset %.1f ms%s", m_stats.line().c_str(), m_smoothClock.offset() * 1000, m_logTag);
 +            m_stats.reset(now);
 +        }
 +        Locker locker { m_lock };
@@ -8549,10 +8660,31 @@ index 000000000..c712e1d95
 +        double seekTime = m_seekTime;
 +        bool running = m_clock->running();
 +        double rate = m_clock->rate();
++        if (serial != m_clockSerial) {
++            m_clockSerial = serial;
++            m_smoothClock.reset();
++        }
++        // Playing: the smooth clock. Otherwise the position stands still (or
++        // is the seek target), and playing starts from the audio clock again.
++        bool smooth = running && !seeking && rate > 0 && !m_clock->stalled();
++        if (!smooth)
++            m_smoothClock.reset();
++        double earlyTolerance = smooth ? FFmpegMedia::presenterSmoothEarlyTolerance : FFmpegMedia::presenterEarlyTolerance;
 +        auto position = [&](double at) {
-+            return seeking ? seekTime : m_clock->time(at);
++            if (seeking)
++                return seekTime;
++            double audio = m_clock->time(at);
++            return smooth ? m_smoothClock.update(at, audio, rate) : audio;
 +        };
 +        double clock = position(now);
++        if (m_smoothClock.snaps() != m_loggedSnaps) {
++            m_loggedSnaps = m_smoothClock.snaps();
++            ffmpegMediaLog("presenter: video clock jumped to the audio clock at %.3f (jump %u)%s", clock, m_loggedSnaps, m_logTag);
++        }
++        if (m_smoothClock.stops() != m_loggedStops) {
++            m_loggedStops = m_smoothClock.stops();
++            ffmpegMediaLog("presenter: the audio clock stands still, video waits at %.3f (stop %u)%s", clock, m_loggedStops, m_logTag);
++        }
 +        m_decoder->setClockHint(clock);
 +        bool needFirstFrame = !m_current || m_current->serial != serial;
 +        std::optional<double> untilDue;
@@ -8564,7 +8696,7 @@ index 000000000..c712e1d95
 +            // Paused or seeking: the first frame at the new position shows at
 +            // once, even though the clock has not reached it.
 +            bool showAtOnce = needFirstFrame && (seeking || !running);
-+            auto decision = FFmpegMedia::decidePresentation(frame->pts, frame->duration, nextPts, clock, showAtOnce);
++            auto decision = FFmpegMedia::decidePresentation(frame->pts, frame->duration, nextPts, clock, showAtOnce, earlyTolerance);
 +            if (decision.action == FFmpegMedia::PresentAction::Wait) {
 +                untilDue = decision.untilDue;
 +                break;
@@ -8597,6 +8729,20 @@ index 000000000..c712e1d95
 +        }
 +        // Still waiting for the first frame of a seek: keep polling.
 +        wait = FFmpegMedia::presenterWaitSeconds(untilDue, rate, running || needFirstFrame);
++        // Diagnostic: if nothing was presented for over a second although
++        // something should be, say why (clock stuck? decoder empty? state
++        // wrong?). One line a second.
++        if (events || (!running && !seeking))
++            m_lastEvent = now;
++        if (now - std::max(m_lastEvent, m_lastIdleLog) >= 1.0) {
++            m_lastIdleLog = now;
++            char until[32] = "none";
++            if (untilDue)
++                std::snprintf(until, sizeof(until), "%.3f", *untilDue);
++            ffmpegMediaLog("presenter: idle running=%d seeking=%d rate=%.2f clock=%.3f serial=%u first=%d untilDue=%s hasFrame=%d wait=%.3f",
++                running ? 1 : 0, seeking ? 1 : 0, rate, clock, serial, needFirstFrame ? 1 : 0, until,
++                m_decoder->peekFrame(serial) ? 1 : 0, wait);
++        }
 +    }
 +    if (events)
 +        post(events);
@@ -8624,10 +8770,10 @@ index 000000000..c712e1d95
 +#endif // ENABLE(VIDEO) && USE(FFMPEG)
 diff --git a/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.h b/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.h
 new file mode 100644
-index 000000000..08b72aa6d
+index 000000000..7fb2f79a7
 --- /dev/null
 +++ b/Source/WebCore/platform/graphics/ffmpeg/FFmpegVideoPresenter.h
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,164 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +//
 +// Video presentation off the main thread for both ffmpeg players.
@@ -8777,6 +8923,13 @@ index 000000000..08b72aa6d
 +    FFmpegMedia::PresenterStats m_stats;
 +    unsigned m_endSerialPosted { 0 };
 +    bool m_endPosted { false };
++    double m_lastIdleLog { 0 };
++    double m_lastEvent { 0 };
++    // What frames are timed by while playing.
++    FFmpegMedia::SmoothVideoClock m_smoothClock;
++    unsigned m_clockSerial { 0 };
++    unsigned m_loggedSnaps { 0 };
++    unsigned m_loggedStops { 0 };
 +
 +    std::atomic<unsigned> m_dropped { 0 };
 +    std::atomic<unsigned> m_pendingEvents { 0 };

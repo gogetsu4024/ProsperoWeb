@@ -165,6 +165,9 @@ Ps5App::~Ps5App() {
   ps5_spawn_set_progress(nullptr, nullptr);
   ps5_spawn_set_media_control(nullptr, nullptr, nullptr);
   WkWebView::set_damage_hook(nullptr, nullptr);
+  if (presenter_) {
+    presenter_->stop();  // its thread reports flips to the overlay
+  }
   video_overlay_.reset();  // its thread calls request_frame()
   presenter_.reset();     // before the window goes
   audio_server_.reset();  // before SDL_Quit
@@ -193,6 +196,12 @@ int Ps5App::run() {
   }
   log_printf("SDL_Init: ok, video driver %s",
              SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "(none)");
+  // Route SDL's own diagnostics (the PS5 video driver's output-mode lines)
+  // into log.txt, not stderr, which has no reader on the console.
+  SDL_LogSetAllPriority(SDL_LOG_PRIORITY_INFO);
+  SDL_LogSetOutputFunction([](void*, int, SDL_LogPriority, const char* message) {
+    log_printf("sdl: %s", message);
+  }, nullptr);
 
   // Before the WebProcess is spawned, so its media can connect at once.
   audio_server_ = Ps5AudioServer::start();
@@ -395,7 +404,18 @@ int Ps5App::run() {
   {
     const char* env = std::getenv("PROSPEROWEB_PRESENT_THREAD");
     const bool threaded = !(env && !std::strcmp(env, "0"));
-    presenter_ = std::make_unique<Ps5Presenter>(window_, threaded, [this] { request_frame(); });
+    if (video_overlay_) {
+      SDL_DisplayMode mode{};
+      const bool known = SDL_GetCurrentDisplayMode(0, &mode) == 0;
+      video_overlay_->set_refresh_hz(known && mode.refresh_rate >= 100 ? 119.88 : 59.94);
+    }
+    presenter_ = std::make_unique<Ps5Presenter>(
+        window_, threaded, [this] { request_frame(); },
+        [this](std::int64_t done_us, const FlipRequest& flip) {
+          if (video_overlay_) {
+            video_overlay_->note_flip(done_us, flip.video, flip.target);
+          }
+        });
     log_printf("present: %s, frames paced by flips and a %u ms tick",
                threaded ? "presenter thread" : "main thread (PROSPEROWEB_PRESENT_THREAD=0)",
                Ps5Presenter::kTickMs);
@@ -1170,10 +1190,18 @@ void Ps5App::composite_and_present() {
   // whenever a new frame arrived or a player moved (no WebKit paint).
   const int top = std::clamp(controller_->content_top(), 0, height_);
   video::PageKey video_page;
+  video::VideoServer::Pace pace;
   if (video_overlay_) {
     if (auto* view = static_cast<Ps5EngineView*>(controller_->active_view())) {
       video_page = Ps5VideoOverlay::page_key(view->web().page());
     }
+    // Frames whose refresh is near become damage now; the presenter wakes us
+    // for the next one.
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    pace = video_overlay_->pace(
+        video_page, std::chrono::duration_cast<std::chrono::microseconds>(now).count(),
+        splash_replaced_ && !presenter_->busy());
+    presenter_->wake_at(pace.wake_us);
     pending_damage_.add(video_overlay_->take_damage(video_page, top, width_, height_));
   }
 
@@ -1204,6 +1232,11 @@ void Ps5App::composite_and_present() {
     if (!pending_damage_.empty() || !pending_chrome_damage_.empty()) {
       stats_.present_waits++;
     }
+    return;
+  }
+  // Without a video frame this flip would still be under way when the next
+  // one is due: the damage waits a few milliseconds and joins it.
+  if (pace.hold_page) {
     return;
   }
   // The pointer goes over everything: recompose where it was and where it
@@ -1243,12 +1276,16 @@ void Ps5App::composite_and_present() {
   const int out_w = std::min(width_, surface->w);
   const int out_h = std::min(height_, surface->h);
   // The overlay's frames stay locked (not swapped by its thread) while used.
+  FlipRequest flip;
+  flip.not_before_us = pace.not_before_us;
+  flip.target = pace.target;
   std::optional<video::VideoServer::Frames> video_frames;
   std::vector<display::VideoLayer> videos;
   if (video_overlay_ && video_page.pid) {
     video_frames.emplace(video_overlay_->acquire(video_page));
     videos = Ps5VideoOverlay::layers(*video_frames, top, width_, height_);
     if (video_frames->new_frames()) {
+      flip.video = true;
       std::uint64_t area = 0;
       for (const auto& v : videos) {
         area += display::intersect(v.rect, v.clip).area();
@@ -1289,7 +1326,7 @@ void Ps5App::composite_and_present() {
   // Under the SDL PS5 driver this de-tiles the rects' bounding box and
   // submits the flip (sceVideoOutSubmitFlip), see ps5_presenter.h.
   stats_.damage_rects += static_cast<std::uint32_t>(present_rects.size());
-  presenter_->submit(std::move(present_rects));
+  presenter_->submit(std::move(present_rects), flip);
 }
 
 }  // namespace prosperoweb::frontend

@@ -18,14 +18,20 @@
 // the server then runs an HwStream for that connection (hwdec_stream.h): its
 // own threads decode, convert and hand the picture the player shows to the
 // same scaling and swap-in path.
+//
+// Those pictures carry a pts, and each gets a target refresh of the display
+// (video_cadence.h): it waits, scaled, in the player's queue until pace()
+// says the compositor should compose it for that refresh.
 #pragma once
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,6 +39,7 @@
 #include "damage_region.h"
 #include "hwdec_stream.h"
 #include "scale.h"
+#include "video_cadence.h"
 
 namespace prosperoweb::video {
 
@@ -49,6 +56,9 @@ struct ServerOptions {
   DecoderFactory decoder_factory;
   // Streams decoded at the same time; more are refused.
   int max_decode_streams = 2;
+  // Show remotely decoded frames on the refresh their pts asks for; false:
+  // as soon as they are ready.
+  bool cadence = true;
   // When true, start() keeps running even if listen() is refused (the Media
   // application-category sandbox forbids it, console run 34): the server then
   // serves only players adopted through add_control_fd().
@@ -112,6 +122,29 @@ class VideoServer {
   // compositor repaints everything when the active page changes.
   std::vector<display::Rect> take_damage(const PageKey& page);
 
+  // What the compositor does about scheduled frames now. Call it before
+  // take_damage() on every pass; times are steady-clock microseconds.
+  struct Pace {
+    // A due frame was swapped in (its damage is pending): compose it and
+    // submit the flip no earlier than not_before_us (0: at once).
+    std::optional<std::int64_t> target;
+    std::int64_t not_before_us = 0;
+    // Call again at this time (0: nothing is waiting).
+    std::int64_t wake_us = 0;
+    // Do not flip without a video frame now: it would push the next one off
+    // its refresh. The damage stays pending and joins that frame's flip.
+    bool hold_page = false;
+  };
+  // `can_compose`: a frame composed now would be flipped (the presenter is
+  // free). Otherwise due frames stay queued.
+  Pace pace(const PageKey& page, std::int64_t now_us, bool can_compose);
+
+  // The display's refresh rate as its mode says.
+  void set_refresh_hz(double hz);
+  // A flip completed at `done_us`. `video`: it brought a new video frame,
+  // for refresh `target` when that was scheduled. Any thread.
+  void note_flip(std::int64_t done_us, bool video, std::optional<std::int64_t> target);
+
   std::size_t player_count();
   // Remotely decoded streams running now.
   int decode_stream_count() const { return decode_streams_.load(); }
@@ -131,6 +164,25 @@ class VideoServer {
     int front_h = 0;
     bool has_frame = false;
     std::uint32_t new_frames = 0;
+    // Scaled frames waiting for their refresh, in order.
+    struct Queued {
+      std::vector<std::uint32_t> pixels;  // rect.w x rect.h
+      std::int64_t target = 0;
+      unsigned epoch = 0;  // of the refresh numbers (VblankClock::epoch)
+    };
+    std::deque<Queued> queue;
+    std::vector<std::vector<std::uint32_t>> spare;  // buffers to reuse
+    VideoCadence cadence;
+    // A frame of `serial` was shown or queued since the last clear, the
+    // newest with last_pts_us.
+    bool primed = false;
+    std::uint32_t serial = 0;
+    double last_pts_us = 0;
+  };
+  // A remotely decoded frame's place in time.
+  struct Timing {
+    std::uint32_t serial = 0;
+    double pts_us = 0;
   };
 
   void run();
@@ -151,7 +203,18 @@ class VideoServer {
   // when nothing was drawn. `drawn_rect`: where it went (when drawn).
   bool render_frame(std::uint32_t key, const display::ImageView& src,
                     std::vector<std::uint32_t>& back, std::vector<std::uint32_t>& scratch,
-                    bool fresh, double* scale_ms, display::Rect* drawn_rect = nullptr);
+                    bool fresh, double* scale_ms, display::Rect* drawn_rect = nullptr,
+                    const Timing* timing = nullptr);
+  // Queues `back` for its refresh. False: show it at once.
+  bool enqueue_locked(Player& p, std::vector<std::uint32_t>& back, const Timing& timing,
+                      std::int64_t now_us);
+  // Swaps the oldest queued frame in.
+  void promote_locked(Player& p);
+  static void recycle_locked(Player& p, std::vector<std::uint32_t>&& pixels);
+  static void clear_queue_locked(Player& p);
+  VblankClock vblank();
+  void count_skipped(std::uint32_t frames);
+  void log_cadence();
   // Sends a complete message to the client (any thread).
   bool send_message(Connection& c, const std::vector<std::uint8_t>& bytes);
   bool handle_stream_message(Connection& c);
@@ -182,6 +245,12 @@ class VideoServer {
     display::Rect rect;
   };
   std::vector<Damage> damage_;
+
+  std::mutex timing_mu_;  // the four below; taken after lock_ when both are
+  VblankClock vblank_;
+  CadenceStats cadence_stats_;
+  std::uint32_t skipped_ = 0;
+  bool logged_fast_refresh_ = false;
 
   // Statistics (server thread).
   struct Stats {

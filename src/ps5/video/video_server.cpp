@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #include <arpa/inet.h>
@@ -31,6 +32,11 @@ using Clock = std::chrono::steady_clock;
 
 std::int64_t now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+      .count();
+}
+
+std::int64_t now_us() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch())
       .count();
 }
 
@@ -64,6 +70,11 @@ bool readable_now(int fd) {
 // Scaled frames larger than this are not drawn (a box far bigger than the
 // screen; the page then shows a hole).
 constexpr std::uint64_t kMaxScaledPixels = 3840ull * 2160ull;
+
+// Frames waiting for their refresh, per player. One or two in practice; more
+// means nobody composes, and the oldest goes.
+constexpr std::size_t kMaxQueuedFrames = 3;
+constexpr std::size_t kMaxSpareBuffers = 2;
 
 // A File segment must be one of the clients' own files.
 bool plausible_file(const std::string& path) {
@@ -497,6 +508,12 @@ bool VideoServer::handle_message(Connection& c) {
         if (!rescale) {
           add_damage_locked(p);  // where it is now
         }
+        if (rescale || !p.visible) {
+          // Scaled for the old box, or not shown any more; what is shown
+          // next goes up at once.
+          clear_queue_locked(p);
+          p.primed = false;
+        }
       }
       // Hidden (another tab, page hidden): the stream stops presenting and
       // frees its pictures; shown: it presents again (see HwStream).
@@ -567,6 +584,8 @@ bool VideoServer::handle_message(Connection& c) {
       Player& p = players_[c.key];
       add_damage_locked(p);
       p.has_frame = false;
+      clear_queue_locked(p);
+      p.primed = false;
       c.source.clear();
       return true;
     }
@@ -672,10 +691,16 @@ void VideoServer::open_stream(Connection& c) {
   Connection* conn = &c;
   const std::uint32_t key = c.key;
   callbacks.send = [this, conn](std::vector<std::uint8_t>&& bytes) { send_message(*conn, bytes); };
-  callbacks.deliver = [this, conn, key](const display::ImageView& view) {
+  const double tick_us = open->timeBaseDen
+                             ? 1e6 * static_cast<double>(open->timeBaseNum) /
+                                   static_cast<double>(open->timeBaseDen)
+                             : 0;
+  callbacks.deliver = [this, conn, key, tick_us](const display::ImageView& view,
+                                                 const FrameTiming& frame) {
     display::Rect rect;
-    if (!render_frame(key, view, conn->stream_back, conn->stream_scratch, true, nullptr,
-                      &rect)) {
+    const Timing timing{frame.serial, static_cast<double>(frame.pts) * tick_us};
+    if (!render_frame(key, view, conn->stream_back, conn->stream_scratch, frame.fresh, nullptr,
+                      &rect, frame.fresh && tick_us > 0 ? &timing : nullptr)) {
       return;
     }
     // Once per change of the picture size or of the video box (page <->
@@ -838,7 +863,8 @@ void VideoServer::render(Connection& c, bool fresh) {
 bool VideoServer::render_frame(std::uint32_t key, const display::ImageView& src,
                                std::vector<std::uint32_t>& back,
                                std::vector<std::uint32_t>& scratch, bool fresh, double* scale_ms,
-                               display::Rect* drawn_rect) {
+                               display::Rect* drawn_rect, const Timing* timing) {
+  const std::int64_t arrival = now_us();
   display::Rect rect;
   bool visible;
   {
@@ -869,14 +895,17 @@ bool VideoServer::render_frame(std::uint32_t key, const display::ImageView& src,
     if (p.rect.w != rect.w || p.rect.h != rect.h) {
       return false;  // resized meanwhile; the geometry message rescales
     }
-    p.front.swap(back);
-    p.front_w = rect.w;
-    p.front_h = rect.h;
-    p.has_frame = true;
-    if (fresh) {
-      p.new_frames++;
+    if (!timing || !enqueue_locked(p, back, *timing, arrival)) {
+      clear_queue_locked(p);
+      p.front.swap(back);
+      p.front_w = rect.w;
+      p.front_h = rect.h;
+      p.has_frame = true;
+      if (fresh) {
+        p.new_frames++;
+      }
+      add_damage_locked(p);
     }
-    add_damage_locked(p);
   }
   if (drawn_rect) {
     *drawn_rect = rect;
@@ -885,6 +914,174 @@ bool VideoServer::render_frame(std::uint32_t key, const display::ImageView& src,
     options_.on_update();
   }
   return true;
+}
+
+bool VideoServer::enqueue_locked(Player& p, std::vector<std::uint32_t>& back,
+                                 const Timing& timing, std::int64_t arrival) {
+  if (!options_.cadence) {
+    return false;
+  }
+  const bool same_serial = p.primed && p.serial == timing.serial;
+  if (same_serial && timing.pts_us == p.last_pts_us) {
+    // Named again (the page punched its hole anew): it is queued already, or
+    // on the screen and drawn once more.
+    return !p.queue.empty();
+  }
+  const VblankClock clock = vblank();
+  const bool first = !same_serial || !p.has_frame || !clock.locked();
+  p.primed = true;
+  p.serial = timing.serial;
+  p.last_pts_us = timing.pts_us;
+  if (first) {
+    p.cadence.reset();  // the first picture, or the first after a seek: at once
+    return false;
+  }
+  const auto target = p.cadence.schedule(timing.pts_us, static_cast<double>(arrival), clock);
+  if (!target) {
+    count_skipped(1);
+    return true;
+  }
+  if (p.queue.size() >= kMaxQueuedFrames) {
+    recycle_locked(p, std::move(p.queue.front().pixels));
+    p.queue.pop_front();
+    count_skipped(1);
+  }
+  p.queue.push_back({std::move(back), *target, clock.epoch()});
+  back.clear();
+  if (!p.spare.empty()) {
+    back = std::move(p.spare.back());
+    p.spare.pop_back();
+  }
+  return true;
+}
+
+void VideoServer::promote_locked(Player& p) {
+  Player::Queued frame = std::move(p.queue.front());
+  p.queue.pop_front();
+  p.front.swap(frame.pixels);
+  p.front_w = p.rect.w;  // a resize clears the queue
+  p.front_h = p.rect.h;
+  p.has_frame = true;
+  p.new_frames++;
+  recycle_locked(p, std::move(frame.pixels));
+  add_damage_locked(p);
+}
+
+void VideoServer::recycle_locked(Player& p, std::vector<std::uint32_t>&& pixels) {
+  if (p.spare.size() < kMaxSpareBuffers) {
+    p.spare.push_back(std::move(pixels));
+  }
+}
+
+void VideoServer::clear_queue_locked(Player& p) {
+  while (!p.queue.empty()) {
+    recycle_locked(p, std::move(p.queue.front().pixels));
+    p.queue.pop_front();
+  }
+}
+
+VideoServer::Pace VideoServer::pace(const PageKey& page, std::int64_t now, bool can_compose) {
+  Pace out;
+  if (!options_.cadence) {
+    return out;
+  }
+  const VblankClock clock = vblank();
+  const double t = static_cast<double>(now);
+  std::uint32_t skipped = 0;
+  std::optional<std::int64_t> next;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    for (auto& [key, p] : players_) {
+      if (p.queue.empty()) {
+        continue;
+      }
+      if (p.pid != page.pid || p.page != page.page || p.queue.back().epoch != clock.epoch()) {
+        // Not on the screen, or the refresh numbers mean something else now:
+        // only the newest frame matters.
+        while (p.queue.size() > 1) {
+          recycle_locked(p, std::move(p.queue.front().pixels));
+          p.queue.pop_front();
+        }
+        promote_locked(p);
+        continue;
+      }
+      while (p.queue.size() > 1 && (p.queue.front().epoch != clock.epoch() ||
+                                    compose_us(clock, p.queue[1].target) <= t)) {
+        recycle_locked(p, std::move(p.queue.front().pixels));
+        p.queue.pop_front();
+        ++skipped;
+      }
+      const std::int64_t target = p.queue.front().target;
+      if (can_compose && compose_us(clock, target) <= t) {
+        promote_locked(p);
+        out.target = out.target ? std::min(*out.target, target) : target;
+      }
+      if (!p.queue.empty()) {
+        next = next ? std::min(*next, p.queue.front().target) : p.queue.front().target;
+      }
+    }
+  }
+  if (skipped) {
+    count_skipped(skipped);
+  }
+  if (out.target) {
+    out.not_before_us = static_cast<std::int64_t>(flip_submit_us(clock, *out.target));
+  }
+  if (next) {
+    // Due already, but the presenter is busy: its completion calls again.
+    const double due = compose_us(clock, *next);
+    out.wake_us = due > t ? static_cast<std::int64_t>(std::ceil(due)) : 0;
+    out.hold_page = !out.target && page_flip_would_delay(clock, *next, t);
+  }
+  return out;
+}
+
+void VideoServer::set_refresh_hz(double hz) {
+  std::lock_guard<std::mutex> lock(timing_mu_);
+  vblank_.set_refresh_hz(hz);
+  logged_fast_refresh_ = vblank_.period_us() < 10000;
+  ps5_log_printf("cadence: display mode %.2f Hz, refresh %.3f ms, scheduler %s", hz,
+                 vblank_.period_us() / 1000, options_.cadence ? "on" : "off");
+}
+
+void VideoServer::note_flip(std::int64_t done, bool video, std::optional<std::int64_t> target) {
+  std::lock_guard<std::mutex> lock(timing_mu_);
+  const std::int64_t refresh = vblank_.on_flip(static_cast<double>(done));
+  if (video) {
+    cadence_stats_.add(refresh, target, vblank_.epoch());
+  }
+}
+
+VblankClock VideoServer::vblank() {
+  std::lock_guard<std::mutex> lock(timing_mu_);
+  return vblank_;
+}
+
+void VideoServer::count_skipped(std::uint32_t frames) {
+  std::lock_guard<std::mutex> lock(timing_mu_);
+  skipped_ += frames;
+}
+
+void VideoServer::log_cadence() {
+  std::string line;
+  bool found_fast = false;
+  {
+    std::lock_guard<std::mutex> lock(timing_mu_);
+    if (!logged_fast_refresh_ && vblank_.period_us() < 10000) {
+      logged_fast_refresh_ = found_fast = true;
+    }
+    if (cadence_stats_.frames()) {
+      line = cadence_stats_.line(vblank_.period_us(), skipped_);
+    }
+    cadence_stats_.restart_window();
+    skipped_ = 0;
+  }
+  if (found_fast) {
+    ps5_log_printf("cadence: the flips show a 120 Hz output (the display mode said 60 Hz)");
+  }
+  if (!line.empty()) {
+    ps5_log_printf("%s | scheduler %s", line.c_str(), options_.cadence ? "on" : "off");
+  }
 }
 
 void VideoServer::close_connection(Connection& c, const char* why) {
@@ -932,6 +1129,7 @@ void VideoServer::log_stats() {
         static_cast<double>(stats_.tcp_bytes) / seconds / 1e6, connections_.size());
   }
   stats_ = Stats{};
+  log_cadence();
 }
 
 }  // namespace prosperoweb::video

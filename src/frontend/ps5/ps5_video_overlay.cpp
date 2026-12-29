@@ -55,6 +55,8 @@ std::unique_ptr<Ps5VideoOverlay> Ps5VideoOverlay::start(std::function<void()> on
   options.filter = scale && !std::strcmp(scale, "nearest") ? display::ScaleFilter::Nearest
                                                             : display::ScaleFilter::Bilinear;
   options.on_update = std::move(on_update);
+  const char* cadence = std::getenv("PROSPEROWEB_VIDEO_CADENCE");
+  options.cadence = !(cadence && (!std::strcmp(cadence, "0") || !std::strcmp(cadence, "off")));
   // Keep serving even if listen() is refused (media category): players then
   // arrive over control sockets (ps5_spawn_set_media_control).
   options.listen_optional = true;

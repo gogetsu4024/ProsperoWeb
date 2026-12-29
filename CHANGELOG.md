@@ -4,6 +4,24 @@ All notable changes to ProsperoWeb are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- 120 Hz output, when the PS5's video settings and the display offer it. 24 fps
+  video is then shown 5 refreshes per frame instead of alternating between 2 and
+  3 at 60 Hz. Needs the SDK's SDL2 rebuilt with `scripts/ci/upgrade-sdk-sdl.sh`.
+- Hardware-decoded video is shown at the screen refresh its timestamp maps to,
+  not when it happens to arrive. `PROSPEROWEB_VIDEO_CADENCE=0` turns this off.
+- A `cadence:` line in `log.txt` every 5 s: how many refreshes each video frame
+  was held, and how many missed their refresh.
+
+### Fixed
+
+- Uneven video for the first 15 seconds or so after a start or a jump: the video
+  clock ran ahead while the sound was still starting. It now starts with the
+  sound, and stops with it when the sound runs dry.
+
 ## v0.4.1 - 2026-12-27
 
 ### Added
