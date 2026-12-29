@@ -117,6 +117,14 @@ PS5_SDK_CRT_COMMIT=dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0 \
   scripts/ci/upgrade-sdk-crt.sh
 ```
 
+Then replace the bundle's SDL2, which always runs at 60 Hz, with one that uses
+the console's 120 Hz output when the PS5's video settings and the display offer
+it (`scripts/ps5/sdl`). Without this step everything still works, at 60 Hz:
+
+```sh
+scripts/ci/upgrade-sdk-sdl.sh
+```
+
 Then, from the repository root:
 
 ```sh

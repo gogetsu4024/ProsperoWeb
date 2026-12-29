@@ -151,6 +151,10 @@ param = {
     "applicationCategoryType": category,
     "applicationDrmType": "free",
     "attribute": 0,
+    # High frame rate: VideoOut then accepts the 119.88 Hz output the SDL
+    # driver asks for (scripts/ps5/sdl). The console still decides: it is only
+    # offered if the PS5's video settings and the display allow 120 Hz.
+    "attribute3": 0x80040,
     "conceptId": tid[4:],
     "contentBadgeType": badge,
     "contentId": app["contentId"],

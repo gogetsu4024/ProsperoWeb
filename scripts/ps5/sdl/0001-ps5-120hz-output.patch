@@ -1,0 +1,98 @@
+Subject: ps5: use the console's 120 Hz output
+
+The driver always ran at 60 Hz, where 24 fps video alternates between 2 and 3
+refreshes. If the console and the display offer 120 Hz (and the title's
+param.json has attribute3 0x80040), ask VideoOut for 119.88 Hz and report it
+as the display mode; otherwise nothing changes.
+
+Applies on top of pacbrew-repo's SDL2 patch, see scripts/ci/upgrade-sdk-sdl.sh.
+diff --git a/src/video/ps5/SDL_ps5video.c b/src/video/ps5/SDL_ps5video.c
+index faf3243..052f2f1 100644
+--- a/src/video/ps5/SDL_ps5video.c
++++ b/src/video/ps5/SDL_ps5video.c
+@@ -43,6 +43,62 @@
+ /* Direct memory for SDL's two VideoOut framebuffers. */
+ #define PS5_VIDEOOUT_MEMSIZE 0x4000000
+ 
++typedef struct PS5_ResolutionStatus {
++    uint32_t full_width;
++    uint32_t full_height;
++    uint32_t pane_width;
++    uint32_t pane_height;
++    uint64_t refresh_rate;
++    float screen_size_inches;
++    uint32_t reserved[4];
++} PS5_ResolutionStatus;
++
++/* Read the console's own video setting: the PS5 screen/video output mode
++   the display is currently on.  "Screen and Video -> 120 Hz Output" plus a
++   120 Hz display plus the title's param.json attribute3 0x80040 make
++   VideoOut answer 1 to is-output-supported for mode 15 (119.88 Hz); then
++   request that same output.  At 119.88 Hz one vblank is 8.3 ms and 24 fps
++   content is shown 5 refreshes per frame (5:5 pulldown) instead of the
++   uneven 2:3 cadence of 60 Hz.  Falls back to the 60 Hz default silently. */
++static void PS5_VideoOut_RequestConsoleOutputMode(PS5_DeviceData *device_data)
++{
++    PS5_ResolutionStatus status;
++    SDL_VideoDisplay *display;
++    int supported;
++    int rc;
++    int i;
++
++    SDL_zero(status);
++    if (sceVideoOutGetResolutionStatus(device_data->handle, &status) == 0) {
++        SDL_Log("PS5 video: console output %ux%u refresh id %llu%s",
++                (unsigned)status.full_width, (unsigned)status.full_height,
++                (unsigned long long)status.refresh_rate,
++                status.refresh_rate == 13 ? " (120 Hz)" : "");
++    }
++
++    supported = sceVideoOutIsOutputSupported(device_data->handle, 15, NULL, NULL, NULL);
++    SDL_Log("PS5 video: 120 Hz output offered by console setting/display: %d", supported);
++    if (supported <= 0) {
++        return;   /* the console's configured output is 60 Hz: keep it */
++    }
++    rc = sceVideoOutConfigureOutput(device_data->handle, 15, NULL, NULL, NULL);
++    if (rc != 0) {
++        SDL_Log("PS5 video: 120 Hz output refused (0x%08x); keeping the 60 Hz default", (unsigned)rc);
++        return;
++    }
++    SDL_Log("PS5 video: 120 Hz output configured (same as the console setting)");
++
++    /* Tell the application (SDL_GetCurrentDisplayMode). */
++    display = SDL_GetDisplay(0);
++    if (display) {
++        display->current_mode.refresh_rate = 120;
++        display->desktop_mode.refresh_rate = 120;
++        for (i = 0; i < display->num_display_modes; ++i) {
++            display->display_modes[i].refresh_rate = 120;
++        }
++    }
++}
++
+ static int PS5_VideoOut_OpenHandle(_THIS)
+ {
+     PS5_DeviceData *device_data = (PS5_DeviceData *)_this->driverdata;
+@@ -65,6 +121,8 @@ static int PS5_VideoOut_OpenHandle(_THIS)
+         return SDL_SetError("sceVideoOutSetFlipRate: %s", strerror(errno));
+     }
+ 
++    PS5_VideoOut_RequestConsoleOutputMode(device_data);
++
+     SDL_zero(vattr);
+     sceVideoOutSetBufferAttribute2(&vattr, 0x8000000022000000UL, 0,
+                                    device_data->surface->w,
+diff --git a/src/video/ps5/SDL_ps5video.h b/src/video/ps5/SDL_ps5video.h
+index dc5dd06..76b4e08 100644
+--- a/src/video/ps5/SDL_ps5video.h
++++ b/src/video/ps5/SDL_ps5video.h
+@@ -89,6 +89,9 @@ void sceVideoOutClose(int);
+ 
+ int sceVideoOutAddFlipEvent(struct kevent*, int, void*);
+ int sceVideoOutSetFlipRate(int, int);
++int sceVideoOutIsOutputSupported(int, uint32_t, const void*, const void*, const void*);
++int sceVideoOutConfigureOutput(int, uint32_t, const void*, const void*, const void*);
++int sceVideoOutGetResolutionStatus(int, void*);
+ int sceVideoOutSubmitFlip(int, int, uint32_t, int64_t);
+ int sceVideoOutDeleteFlipEvent(struct kevent*, int);
+ 

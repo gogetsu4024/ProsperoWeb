@@ -169,6 +169,9 @@ jobs:
       - name: Upgrade the SDK CRT for 14.0+
         run: scripts/ci/timed.sh "SDK CRT upgrade" scripts/ci/upgrade-sdk-crt.sh
 
+      - name: Upgrade the SDK's SDL2 for 120 Hz output
+        run: scripts/ci/timed.sh "SDK SDL2 upgrade" scripts/ci/upgrade-sdk-sdl.sh
+
       - name: Save the SDK tarball
         if: steps.sdk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
