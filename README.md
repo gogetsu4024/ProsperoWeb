@@ -4,12 +4,15 @@
 >
 > [ProsperoWeb](https://github.com/kvaps/ProsperoWeb) is [kvaps](https://github.com/kvaps)'s
 > project, licensed GPL-3.0. The design, code and documentation belong to kvaps
-> and the contributors. This fork adds firmware 14.x support and nothing else.
+> and the contributors. This fork adds firmware 14.x support and smoother video.
 >
-> **Change:** the v0.41.1 SDK bundle ships a CRT that only knows firmware up to
+> **Firmware 14.x:** the v0.41.1 SDK bundle ships a CRT that only knows firmware up to
 > 13.60; on 14.0 it exits before `main()`, so the browser never starts. This fork
 > upgrades the CRT to ps5-payload-dev/sdk v0.50 (`scripts/ci/upgrade-sdk-crt.sh`),
 > which carries the 14.0..14.42 offsets.
+>
+> **Smoother video:** 120 Hz output where the PS5 and the TV offer it, and video
+> frames shown on the screen refresh they are meant for (v0.4.2).
 >
 > **Tested on firmware 14.00 and 14.23.** A PR with this fix is open upstream.
 
